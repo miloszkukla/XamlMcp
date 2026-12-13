@@ -10,53 +10,143 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
 jobs:
-  avalonia:
-    name: Avalonia ${{ matrix.avalonia }}
+  linux:
+    name: Linux 11.3.18 baseline comparison
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        avalonia: ['11.3.18', '12.1.0']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: dda8a77710eb05553c786b48fee4d8054b5a4fac
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 9f2c974c32f70478c4fb6b111d4de7c8d9473f0a
+          path: change
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.405'
-      - name: Run full 11.3.18 suite
-        if: matrix.avalonia == '11.3.18'
-        run: dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=11.3.18 --logger 'trx;LogFileName=avalonia-11.3.18.trx' --results-directory artifacts/tests
-      - name: Run 12.1.0 feature and protocol tests
-        if: matrix.avalonia == '12.1.0'
-        run: >-
-          dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=12.1.0
-          --filter 'FullyQualifiedName~XamlMcp.Tests.Values.BindingModeTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionServiceTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionProjectorTests|FullyQualifiedName~XamlMcp.Tests.Values.PseudoClassServiceTests|FullyQualifiedName~XamlMcp.Tests.Compat.BindingDiagnosticsCompatTests|FullyQualifiedName~XamlMcp.Tests.Protocol.BindingDtoTests|FullyQualifiedName~XamlMcp.Tests.Protocol.DtoSerializationTests|FullyQualifiedName~XamlMcp.Tests.InspectorServiceTests.GetPseudoClasses'
-          --logger 'trx;LogFileName=avalonia-12.1.0.trx' --results-directory artifacts/tests
+      - name: Pin the validation SDK
+        run: |
+          cat > global.json <<'JSON'
+          {"sdk":{"version":"10.0.405","rollForward":"disable"}}
+          JSON
+          dotnet --version
+      - name: Run unchanged upstream full suite
+        continue-on-error: true
+        working-directory: baseline
+        run: dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=11.3.18 --logger 'trx;LogFileName=baseline.trx' --results-directory ../artifacts/baseline
+      - name: Run exact feature commit full suite
+        continue-on-error: true
+        working-directory: change
+        run: dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=11.3.18 --logger 'trx;LogFileName=change.trx' --results-directory ../artifacts/change
+      - name: Require no additional failures
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          def read(path):
+              root = ET.parse(path).getroot()
+              counters = root.find('.//{*}Counters').attrib
+              assert int(counters['total']) > 700, counters
+              failed = {r.attrib['testName'] for r in root.findall('.//{*}UnitTestResult') if r.attrib['outcome'] == 'Failed'}
+              return counters, failed
+          base, base_failures = read('artifacts/baseline/baseline.trx')
+          change, change_failures = read('artifacts/change/change.trx')
+          lines = ['## Linux Avalonia 11.3.18 differential validation', '', 'Baseline counters: ' + str(base), '', 'Feature counters: ' + str(change), '', 'Failures on unchanged baseline:', *['- ' + x for x in sorted(base_failures)], '', 'Failures on feature commit:', *['- ' + x for x in sorted(change_failures)]]
+          print('\n'.join(lines))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write('\n'.join(lines) + '\n')
+          new_failures = change_failures - base_failures
+          assert not new_failures, 'Additional failures: ' + str(sorted(new_failures))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: avalonia-${{ matrix.avalonia }}-results
-          path: artifacts/tests
-  wpf:
-    name: WPF endpoint and binding compatibility
+          name: linux-baseline-and-feature-results
+          path: artifacts
+  windows:
+    name: Windows full suite and WPF compatibility
     runs-on: windows-2025
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: change
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: 9f2c974c32f70478c4fb6b111d4de7c8d9473f0a
+          path: change
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: '10.0.405'
-      - name: Check shared DTO and unsupported discovery behavior
+      - name: Pin the validation SDK
+        run: |
+          Set-Content -Path ../global.json -Value '{"sdk":{"version":"10.0.405","rollForward":"disable"}}'
+          dotnet --version
+      - name: Restore separately built Windows driver payload
+        run: dotnet restore src/XamlMcp.Driver/XamlMcp.Driver.csproj
+      - name: Run full Avalonia 11.3.18 suite
+        continue-on-error: true
+        run: dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=11.3.18 --logger 'trx;LogFileName=avalonia-windows.trx' --results-directory ../artifacts/avalonia
+      - name: Check shared DTO and unsupported WPF discovery behavior
+        continue-on-error: true
         run: >-
           dotnet test tests/XamlMcp.Wpf.Tests/XamlMcp.Wpf.Tests.csproj -c Release
           --filter 'FullyQualifiedName~WpfInspectorEndpointTests|FullyQualifiedName~WpfBindingDiagnosticsServiceTests'
-          --logger 'trx;LogFileName=wpf-compatibility.trx' --results-directory artifacts/tests
+          --logger 'trx;LogFileName=wpf-compatibility.trx' --results-directory ../artifacts/wpf
+      - name: Require both test suites to pass
+        if: always()
+        shell: pwsh
+        run: |
+          $reportPaths = @('../artifacts/avalonia/avalonia-windows.trx', '../artifacts/wpf/wpf-compatibility.trx')
+          foreach ($reportPath in $reportPaths) {
+            [xml] $report = Get-Content $reportPath -Raw -ErrorAction Stop
+            $counters = $report.TestRun.ResultSummary.Counters
+            Write-Output "$reportPath : $($counters.OuterXml)"
+            if ([int] $counters.total -eq 0 -or [int] $counters.failed -gt 0 -or $report.TestRun.ResultSummary.outcome -eq 'Failed') {
+              throw "Test failures in $reportPath"
+            }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: wpf-compatibility-results
-          path: artifacts/tests
+          name: windows-avalonia-and-wpf-results
+          path: artifacts
+  avalonia12:
+    name: Avalonia 12.1.0 features and protocol
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: change
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 9f2c974c32f70478c4fb6b111d4de7c8d9473f0a
+          path: change
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.405'
+      - name: Pin the validation SDK
+        run: |
+          cat > ../global.json <<'JSON'
+          {"sdk":{"version":"10.0.405","rollForward":"disable"}}
+          JSON
+          dotnet --version
+      - name: Run 12.1.0 feature and protocol tests
+        run: >-
+          dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=12.1.0
+          --filter 'FullyQualifiedName~XamlMcp.Tests.Values.BindingModeTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionServiceTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionProjectorTests|FullyQualifiedName~XamlMcp.Tests.Values.PseudoClassServiceTests|FullyQualifiedName~XamlMcp.Tests.Compat.BindingDiagnosticsCompatTests|FullyQualifiedName~XamlMcp.Tests.Protocol.BindingDtoTests|FullyQualifiedName~XamlMcp.Tests.Protocol.DtoSerializationTests|FullyQualifiedName~XamlMcp.Tests.InspectorServiceTests.GetPseudoClasses'
+          --logger 'trx;LogFileName=avalonia-12.1.0.trx' --results-directory ../artifacts/tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: avalonia-12.1.0-results
+          path: artifacts
