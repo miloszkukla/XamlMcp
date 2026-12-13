@@ -1,0 +1,62 @@
+name: Validate Avalonia diagnostic additions
+on:
+  push:
+    branches: [validation/avalonia-diagnostic-discovery]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  AVALONIA_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+jobs:
+  avalonia:
+    name: Avalonia ${{ matrix.avalonia }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        avalonia: ['11.3.18', '12.1.0']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.405'
+      - name: Run full 11.3.18 suite
+        if: matrix.avalonia == '11.3.18'
+        run: dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=11.3.18 --logger 'trx;LogFileName=avalonia-11.3.18.trx' --results-directory artifacts/tests
+      - name: Run 12.1.0 feature and protocol tests
+        if: matrix.avalonia == '12.1.0'
+        run: >-
+          dotnet test tests/XamlMcp.Tests/XamlMcp.Tests.csproj -c Release -p:AvaloniaTestVersion=12.1.0
+          --filter 'FullyQualifiedName~XamlMcp.Tests.Values.BindingModeTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionServiceTests|FullyQualifiedName~XamlMcp.Tests.Values.BindingExceptionProjectorTests|FullyQualifiedName~XamlMcp.Tests.Values.PseudoClassServiceTests|FullyQualifiedName~XamlMcp.Tests.Compat.BindingDiagnosticsCompatTests|FullyQualifiedName~XamlMcp.Tests.Protocol.BindingDtoTests|FullyQualifiedName~XamlMcp.Tests.Protocol.DtoSerializationTests|FullyQualifiedName~XamlMcp.Tests.InspectorServiceTests.GetPseudoClasses'
+          --logger 'trx;LogFileName=avalonia-12.1.0.trx' --results-directory artifacts/tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: avalonia-${{ matrix.avalonia }}-results
+          path: artifacts/tests
+  wpf:
+    name: WPF endpoint and binding compatibility
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.405'
+      - name: Check shared DTO and unsupported discovery behavior
+        run: >-
+          dotnet test tests/XamlMcp.Wpf.Tests/XamlMcp.Wpf.Tests.csproj -c Release
+          --filter 'FullyQualifiedName~WpfInspectorEndpointTests|FullyQualifiedName~WpfBindingDiagnosticsServiceTests'
+          --logger 'trx;LogFileName=wpf-compatibility.trx' --results-directory artifacts/tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: wpf-compatibility-results
+          path: artifacts/tests
