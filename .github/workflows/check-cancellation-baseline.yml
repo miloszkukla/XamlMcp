@@ -1,0 +1,74 @@
+name: Reproduce upstream cancellation test
+on:
+  push:
+    branches: [validation/avalonia-cancellation-baseline]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  AVALONIA_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+jobs:
+  baseline:
+    name: Unchanged upstream cancellation test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: baseline
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: dda8a77710eb05553c786b48fee4d8054b5a4fac
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: '10.0.405'
+      - name: Pin the validation SDK
+        run: |
+          cat > ../global.json <<'JSON'
+          {"sdk":{"version":"10.0.405","rollForward":"disable"}}
+          JSON
+          dotnet --version
+      - name: Repeat only the unchanged cancellation test, at most 20 times
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import xml.etree.ElementTree as ET
+          project = 'tests/XamlMcp.Tests/XamlMcp.Tests.csproj'
+          case = 'XamlMcp.Tests.Mcp.AgentClientTests.Cancelling_While_Queued_Behind_Another_Call_Should_Not_Kill_The_Client'
+          found = False
+          for attempt in range(1, 21):
+              results = pathlib.Path('../artifacts') / str(attempt)
+              command = ['dotnet', 'test', project, '-c', 'Release', '-p:AvaloniaTestVersion=11.3.18', '--filter', 'FullyQualifiedName=' + case, '--logger', 'trx;LogFileName=case.trx', '--results-directory', str(results)]
+              if attempt > 1:
+                  command += ['--no-build', '--no-restore']
+              completed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              results.mkdir(parents=True, exist_ok=True)
+              (results / 'console.log').write_text(completed.stdout)
+              print('Attempt', attempt, 'exit code', completed.returncode, flush=True)
+              report = ET.parse(results / 'case.trx').getroot()
+              counters = report.find('.//{*}Counters').attrib
+              assert int(counters['total']) == 1, counters
+              if int(counters['failed']):
+                  assert 'TaskCanceledException' in completed.stdout and 'OperationCanceledException' in completed.stdout, completed.stdout
+                  print(completed.stdout, flush=True)
+                  message = 'Reproduced exact cancellation-subtype failure on unchanged upstream dda8a77, attempt ' + str(attempt) + '.'
+                  print(message, flush=True)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                      summary.write(message + '\n')
+                  found = True
+                  break
+              assert completed.returncode == 0, completed.stdout
+          assert found, 'The intermittent baseline failure did not reproduce within the bounded 20 attempts.'
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: upstream-cancellation-reproduction
+          path: artifacts
